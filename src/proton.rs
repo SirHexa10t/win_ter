@@ -181,6 +181,11 @@ const WAYLAND_DRIVER: &[&str] =
 /// The environment variable that switches a Proton's Wayland driver on.
 pub const WAYLAND_SWITCH: &str = "PROTON_ENABLE_WAYLAND";
 
+/// The environment variable that switches proton-cachyos's FSR4 upgrade off, as 0: on otherwise, it
+/// downloads AMD's FSR4 upscaler into the game's prefix at every start — which, with no network,
+/// fails, at length.
+pub const FSR4_SWITCH: &str = "PROTON_FSR4_UPGRADE";
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

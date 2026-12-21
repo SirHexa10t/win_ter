@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "terminal_choice"
 version = "0.1.0"
-source = "git+https://github.com/SirHexa10t/terminal_choice.git?branch=main#edbaa5c3c8efba0d6dabb98e449dcc2bd09ddb3c"
+source = "git+https://github.com/SirHexa10t/terminal_choice.git?branch=main#fbb4a001a5f270c0fc1cab85b65f5621e06e66ba"
 dependencies = [
  "console",
  "libc",

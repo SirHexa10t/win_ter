@@ -1,18 +1,19 @@
-//! The folders too broad for a game to write to: one that is, or holds, the user's own folders
+//! The folders too broad for a game to see: one that is, or holds, the user's own folders
 //! ([`users_folders`]: the home, the folders their files and their programs' data live in, the
-//! folder every game's own is made in), or where a filesystem is mounted ([`mount_points`]) — the
-//! game could write to all of it. [`too_broad`] says which and why.
+//! folders every game's own is made in), or where a filesystem is mounted ([`mount_points`]) — the
+//! game could read, or write to, all of it. [`too_broad`] says which and why.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::prefix::PREFIXES_DIR;
+use crate::web::PROFILES_DIR;
 
-/// The user's own folders, which no folder the game may write to may be or hold, each with how a
-/// message names it: the home; the folder every game's own is made in; where programs keep their
-/// settings, data, state and caches (`XDG_CONFIG_HOME` and the rest, read through `env`, else
-/// their usual places); and the folders the user's files live in ([`user_dirs`]). Each with its
-/// links resolved; `home` is too.
+/// The user's own folders, which no folder the game sees may be or hold, each with how a message
+/// names it: the home; the folders every game's own is made in, Windows games' and web games';
+/// where programs keep their settings, data, state and caches (`XDG_CONFIG_HOME` and the rest,
+/// read through `env`, else their usual places); and the folders the user's files live in
+/// ([`user_dirs`]). Each with its links resolved; `home` is too.
 pub(crate) fn users_folders(
     home: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -34,11 +35,15 @@ pub(crate) fn users_folders(
         base("XDG_STATE_HOME", ".local/state"),
         base("XDG_CACHE_HOME", ".cache"),
     ];
-    let prefixes = home.join(PREFIXES_DIR);
+    let (prefixes, profiles) = (home.join(PREFIXES_DIR), home.join(PROFILES_DIR));
     let named = |dir: PathBuf| (format!("{}, one of your own folders", shown(&dir, home)), dir);
+    let made_in = |dir: PathBuf, kind: &str| {
+        (format!("{}, where every {kind} game's own folder is made", shown(&dir, home)), dir)
+    };
     [
         ("your home folder".to_string(), home.to_path_buf()),
-        (format!("{}, where every game's own folder is made", shown(&prefixes, home)), prefixes),
+        made_in(prefixes, "Windows"),
+        made_in(profiles, "web"),
     ]
     .into_iter()
     .chain(programs.into_iter().chain(user_dirs).map(named))
@@ -71,9 +76,9 @@ fn user_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// What a folder the game may write to mayn't be, said as "it is …" or "it holds …", if so: one of
-/// the user's own folders (`own`, [`users_folders`]), or where a filesystem is mounted (`mounts`),
-/// or a folder holding one.
+/// What a folder the game sees mayn't be, said as "it is …" or "it holds …", if so: one of the
+/// user's own folders (`own`, [`users_folders`]), or where a filesystem is mounted (`mounts`), or
+/// a folder holding one.
 pub(crate) fn too_broad(
     folder: &Path,
     own: &[(String, PathBuf)],
@@ -147,13 +152,13 @@ mod tests {
     use super::*;
     use crate::proton::tests::scratch;
 
-    /// A folder the game may write to mayn't be, or hold, the user's own folders — the home; the
-    /// folders `user-dirs.dirs` names, wherever they are, else their usual ones; the programs'
-    /// settings, data, state and caches, where the environment says or usually; the folder every
-    /// game's own is made in — or where a filesystem is mounted. A folder inside one of them is a
-    /// game's own, and fine.
+    /// A folder the game sees mayn't be, or hold, the user's own folders — the home; the folders
+    /// `user-dirs.dirs` names, wherever they are, else their usual ones; the programs' settings,
+    /// data, state and caches, where the environment says or usually; the folders every game's own
+    /// is made in — or where a filesystem is mounted. A folder inside one of them is a game's own,
+    /// and fine.
     #[test]
-    fn a_folder_the_game_writes_to_mustnt_be_or_hold_the_users_own() {
+    fn a_folder_the_game_sees_mustnt_be_or_hold_the_users_own() {
         let home = crate::canonical(&scratch("broad"));
         std::fs::create_dir_all(home.join(".config")).unwrap();
         let user_dirs = "# xdg-user-dirs-update\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\nXDG_MUSIC_DIR=\"/mnt/music\"\nXDG_DESKTOP_DIR=\"$HOME/\"\n";
@@ -186,7 +191,13 @@ mod tests {
         assert_eq!(
             why(&home.join("Games")),
             said(
-                "it holds ~/Games/manual_run_proton_prefixes, where every game's own folder is made"
+                "it holds ~/Games/manual_run_proton_prefixes, where every Windows game's own folder is made"
+            )
+        );
+        assert_eq!(
+            why(&home.join("Games/manual_run_web_profiles")),
+            said(
+                "it is ~/Games/manual_run_web_profiles, where every web game's own folder is made"
             )
         );
         assert_eq!(
@@ -200,6 +211,7 @@ mod tests {
             home.join(".config/itch/apps/ice"),
             home.join("Games/Some Game"),
             home.join("Games/manual_run_proton_prefixes/Some Game-1"),
+            home.join("Games/manual_run_web_profiles/Some Game-1"),
             PathBuf::from("/mnt/games/steamapps/common/G"),
         ] {
             assert_eq!(why(&fine), None, "{}", fine.display());

@@ -1,28 +1,50 @@
 //! The sandbox: bubblewrap's arguments for one run ([`bwrap_args`]), from what the run puts
 //! together ([`Plan`]) and what this computer has to show ([`Host`]), and the sandbox's first step
 //! ([`serve_filtered_if_asked`]) — the running program started again inside it, which sets the
-//! syscall filter in place before Proton starts.
+//! syscall filter in place before Proton starts, or before it serves a web game to a browser.
+//! For a game given the network, it's started under pasta too, before bubblewrap, to keep the
+//! game off this computer and the local network ([`lan`]).
+//!
+//! The sandbox is the same for both kinds of game; what differs ([`Runner`]) is what runs in it,
+//! and whether the game's folder is writable: a Windows game's is, a web game's is only read.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::prefix::PFX_DIR;
-use crate::{proton, seccomp};
+use crate::{lan, proton, seccomp, web};
 
-/// What one run puts together: what its lines are signed with, its Proton, the game and its
-/// arguments, the game's own folder (the prefix), the folders it may write to, and whether it gets
-/// the network and Wayland.
+/// What one run puts together: what its lines are signed with, what runs the game, the game's
+/// folder, its own folder, the folders allowed it, and whether it gets the network and Wayland.
 pub(crate) struct Plan<'a> {
     pub(crate) name: &'a str,
-    pub(crate) proton: &'a Path,
-    pub(crate) exe: &'a Path,
+    pub(crate) runner: Runner<'a>,
+    /// The game's folder: the .exe's, which a Windows game may write to; or the page's, which a
+    /// web game's browser only reads.
     pub(crate) game_dir: &'a Path,
-    pub(crate) prefix: &'a Path,
-    pub(crate) allowed: &'a [PathBuf],
-    pub(crate) game_args: &'a [String],
+    /// The game's own folder, with the home it sees: a Windows game's Wine prefix, or a web game's
+    /// browser profile — where each keeps its saves.
+    pub(crate) own_folder: &'a Path,
+    /// The folders allowed it, read-only (`--allow-read`).
+    pub(crate) allow_read: &'a [PathBuf],
+    /// The folders allowed it, read-write (`--allow-write`).
+    pub(crate) allow_write: &'a [PathBuf],
     pub(crate) network: bool,
+    /// Given the network, whether the game may reach the local network too (`--network-lan`):
+    /// this computer's own addresses stay out of its reach either way ([`lan::blocked`]).
+    pub(crate) lan: bool,
     pub(crate) wayland: bool,
+}
+
+/// What runs the game in the sandbox.
+pub(crate) enum Runner<'a> {
+    /// Proton, from its folder, running a Windows game's .exe with the game's arguments; with
+    /// `keep_fsr4`, leaving proton-cachyos's FSR4 upgrade as it is ([`proton::FSR4_SWITCH`]).
+    Proton { proton: &'a Path, exe: &'a Path, game_args: &'a [String], keep_fsr4: bool },
+    /// A browser, run by the sandbox's first step, which serves the game's folder to it first
+    /// ([`web::serve_and_browse`]); `page` is the game's page, in its folder.
+    Web { browser: &'a Path, page: &'a Path },
 }
 
 /// What of this computer the sandbox shows the game, found by [`Host::here`]; apart from the
@@ -44,9 +66,18 @@ pub(crate) struct Host {
     pub(crate) sound: Vec<PathBuf>,
     /// udev's device database, through which controllers are found.
     pub(crate) udev: Option<PathBuf>,
-    /// The folder `/etc/resolv.conf` links into, outside what's shown anyway (systemd-resolved
-    /// keeps it in `/run`): name lookups, for a game given the network.
-    pub(crate) resolver: Option<PathBuf>,
+    /// Name lookups, for a game given the network: the sandbox's own resolv.conf, here
+    /// ([`write_resolv_conf`]), and where `/etc/resolv.conf` leads (its links followed), where the
+    /// sandbox shows it instead. None where this computer has no resolv.conf.
+    pub(crate) resolver: Option<(PathBuf, PathBuf)>,
+    /// `ip`, from iproute2, which sets the rules that keep a game given the network off this
+    /// computer and the local network ([`lan::keep_off`]); None where it isn't found.
+    pub(crate) ip: Option<PathBuf>,
+    /// This computer's own networks and addresses, as it is on now ([`lan::Own`]).
+    pub(crate) own: lan::Own,
+    /// The user's ids (uid, gid), which the game keeps in the sandbox: given the network,
+    /// bubblewrap starts as root of pasta's user namespace ([`command`]), and would make it root.
+    pub(crate) ids: (u32, u32),
     /// The environment a game takes along: locale, timezone, and what tunes Proton and the graphics
     /// stack ([`passed_along`]).
     pub(crate) env: Vec<(String, OsString)>,
@@ -56,9 +87,11 @@ pub(crate) struct Host {
     /// Whether this bubblewrap can keep the sandbox from making user namespaces of its own
     /// (`--disable-userns`): from version 0.8, and only where it isn't installed setuid.
     pub(crate) userns_locked: bool,
-    /// The running program, put in the sandbox to set the syscall filter in place before Proton
-    /// starts ([`serve_filtered_if_asked`]); none where there's no filter for this architecture.
-    pub(crate) filter_exe: Option<PathBuf>,
+    /// The running program, put in the sandbox as its first step ([`serve_filtered_if_asked`]):
+    /// to set the syscall filter in place, and for a web game, to serve it to the browser.
+    pub(crate) program: Option<PathBuf>,
+    /// Whether there's a syscall filter for this architecture ([`seccomp::program`]).
+    pub(crate) filter: bool,
 }
 
 impl Host {
@@ -106,10 +139,16 @@ impl Host {
             .flat_map(|dir| SOUND_SOCKETS.iter().map(move |socket| dir.join(socket)))
             .filter(|socket| socket.exists())
             .collect();
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| crate::home().join(".cache"));
         let resolver = std::fs::canonicalize("/etc/resolv.conf")
             .ok()
-            .filter(|target| !target.starts_with("/etc") && !target.starts_with("/usr"))
-            .and_then(|target| target.parent().map(Path::to_path_buf));
+            .filter(|target| target.is_file())
+            .map(|target| (cache.join(RESOLV_CONF_HERE), target));
+        // SAFETY: getuid and getgid take nothing, and can't fail.
+        let ids = unsafe { (libc::getuid(), libc::getgid()) };
         let env = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
             .filter(|(key, _)| passed_along(key))
@@ -124,11 +163,17 @@ impl Host {
             sound,
             udev: Some(PathBuf::from("/run/udev")).filter(|udev| udev.is_dir()),
             resolver,
+            ip: path_hits("ip")
+                .into_iter()
+                .chain(SBIN_DIRS.iter().map(|dir| Path::new(dir).join("ip")))
+                .find(|ip| executable(ip)),
+            own: lan::Own::here(),
+            ids,
             env,
             overlays: from_0_8,
             userns_locked: from_0_8 && !setuid("bwrap"),
-            filter_exe: seccomp::program(std::env::consts::ARCH)
-                .and_then(|_| std::env::current_exe().ok()),
+            program: std::env::current_exe().ok(),
+            filter: seccomp::program(std::env::consts::ARCH).is_some(),
         }
     }
 }
@@ -151,16 +196,19 @@ fn setuid(program: &str) -> bool {
 }
 
 /// Every executable `program` on `PATH`, in its order.
-fn path_hits(program: &str) -> Vec<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn path_hits(program: &str) -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
-        .filter(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        .filter(|file| executable(file))
         .collect()
+}
+
+/// Whether `file` is a file that can be run.
+fn executable(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(file)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Whether `program` is on `PATH`.
@@ -179,25 +227,50 @@ fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The sandbox's first step: the running program started again inside it
-/// (`PROGRAM --win-ter-filtered NAME COMMAND ARGS…`), which sets the syscall filter in
-/// place ([`seccomp`]) and becomes COMMAND — Proton's run, which the filter then holds for good;
-/// NAME is what its lines are signed with. Returns `false` straight away where this process wasn't
-/// started as that step; never returns otherwise. A filter that can't be set ends the process
-/// there, so that no game runs unfiltered where a filter was meant.
+/// The sandbox's first step: the running program started again inside it, which sets the syscall
+/// filter in place ([`seccomp`]), then goes on as it was started. As
+/// `PROGRAM --win-ter-filtered NAME COMMAND ARGS…`, it becomes COMMAND — Proton's run, which the
+/// filter then holds for good. As `PROGRAM --win-ter-web NAME …`, it serves a web game to the
+/// browser it runs (`web::serve_and_browse`), the filter holding both; this one is started where
+/// there's no filter for the architecture too, and goes without. NAME is what its lines are signed
+/// with. Returns `false` straight away where this process wasn't started as that step; never
+/// returns otherwise. A filter that can't be set ends the process there, so that no game runs
+/// unfiltered where a filter was meant.
+///
+/// For a game given the network, it's started under pasta too, before bubblewrap, as
+/// `PROGRAM --win-ter-net NAME IP NETS COMMAND ARGS…`: it sets the rules that keep the game off
+/// NETS, this computer's addresses and the local network, then becomes COMMAND, bubblewrap.
 ///
 /// A program embedding this crate hands its process to this before anything else.
 pub fn serve_filtered_if_asked() -> bool {
     use std::os::unix::process::CommandExt;
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(FILTERED_MARKER)) {
-        return false;
-    }
+    let web = match args.next() {
+        Some(marker) if marker == NET_MARKER => keep_off_then_run(args),
+        Some(marker) if marker == FILTERED_MARKER => false,
+        Some(marker) if marker == WEB_MARKER => true,
+        _ => return false,
+    };
     let name = args.next().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    if web {
+        if seccomp::program(std::env::consts::ARCH).is_some() {
+            filter_or_end(&name);
+        }
+        web::serve_and_browse(&name, args);
+    }
     let Some(command) = args.next() else {
         eprintln!("{name}: the sandbox was given nothing to run");
         std::process::exit(127);
     };
+    filter_or_end(&name);
+    let err = Command::new(&command).args(args).exec();
+    eprintln!("{name}: couldn't start {}: {err}", command.to_string_lossy());
+    std::process::exit(127);
+}
+
+/// Set the syscall filter in place for this process and all it starts, or end the process saying
+/// why not, signed with `name`.
+fn filter_or_end(name: &str) {
     let arch = std::env::consts::ARCH;
     let filter = seccomp::program(arch)
         .ok_or_else(|| std::io::Error::other(format!("there's none for {arch}")));
@@ -205,29 +278,121 @@ pub fn serve_filtered_if_asked() -> bool {
         eprintln!("{name}: couldn't set the syscall filter in place: {err}");
         std::process::exit(127);
     }
+}
+
+/// The step under pasta, after its marker ([`NET_MARKER`]): `NAME IP NETS COMMAND ARGS…`. The
+/// rules that keep this network namespace off NETS, by commas, set by IP ([`lan::keep_off`]), then
+/// COMMAND, bubblewrap. Rules that can't be set end the process there, saying why, signed with
+/// NAME, so that no game reaches what it was meant kept off.
+fn keep_off_then_run(mut args: impl Iterator<Item = OsString>) -> ! {
+    use std::os::unix::process::CommandExt;
+    let name = args.next().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let ip = PathBuf::from(args.next().unwrap_or_default());
+    let listed = args.next().unwrap_or_default();
+    let nets: Option<Vec<lan::Net>> = listed
+        .to_string_lossy()
+        .split(',')
+        .filter(|net| !net.is_empty())
+        .map(lan::Net::parse)
+        .collect();
+    let kept = match nets {
+        Some(nets) => lan::keep_off(&ip, &nets, DNS_ADDRESS),
+        None => Err(format!("{} isn't a list of networks", listed.to_string_lossy())),
+    };
+    if let Err(err) = kept {
+        eprintln!("{name}: couldn't keep the game off this computer and the local network: {err}");
+        std::process::exit(127);
+    }
+    let Some(command) = args.next() else {
+        eprintln!("{name}: the sandbox was given nothing to run");
+        std::process::exit(127);
+    };
     let err = Command::new(&command).args(args).exec();
     eprintln!("{name}: couldn't start {}: {err}", command.to_string_lossy());
     std::process::exit(127);
 }
 
+/// The sandbox's command: `bwrap` with its arguments ([`bwrap_args`]); for a game given the
+/// network, under pasta ([`PASTA_ARGS`]), which gives it a network of its own, in the namespace
+/// bubblewrap would otherwise make to cut it off — bubblewrap started there by the running
+/// program, which keeps the game off this computer and the local network first ([`net_step`]).
+pub(crate) fn command(plan: &Plan, host: &Host) -> Vec<OsString> {
+    let mut command: Vec<OsString> = Vec::new();
+    if plan.network {
+        command.push(PASTA.into());
+        command.extend(PASTA_ARGS.iter().map(OsString::from));
+        command.push("--".into());
+        command.extend(net_step(plan, host));
+    }
+    command.push("bwrap".into());
+    command.extend(bwrap_args(plan, host));
+    command
+}
+
+/// For a game given the network, the step under pasta that keeps it off what it mustn't reach
+/// ([`lan::blocked`]) before bubblewrap starts: `PROGRAM --win-ter-net NAME IP NETS`, NETS by
+/// commas ([`keep_off_then_run`]). Nothing where there's nothing to keep it off; nor where there's
+/// no program or `ip` to do it — a run the command line refuses before it gets here.
+fn net_step(plan: &Plan, host: &Host) -> Vec<OsString> {
+    let blocked = lan::blocked(&host.own, plan.lan);
+    let (Some(program), Some(ip)) = (&host.program, &host.ip) else { return Vec::new() };
+    if blocked.is_empty() {
+        return Vec::new();
+    }
+    let nets: Vec<String> = blocked.iter().map(lan::Net::to_string).collect();
+    vec![program.into(), NET_MARKER.into(), plan.name.into(), ip.into(), nets.join(",").into()]
+}
+
+/// Write the sandbox's own resolv.conf at `file` ([`Host::resolver`]), unless it's there as it
+/// should be: name lookups sent to pasta's [`DNS_ADDRESS`]. Written beside it, then moved over it,
+/// so that a run starting meanwhile never reads it half-written.
+pub(crate) fn write_resolv_conf(file: &Path) -> Result<(), String> {
+    let text = format!(
+        "# Written by win_ter for a game given the network; changes here are lost. Its name lookups\n# go to pasta, which passes them on to this computer's own resolver.\nnameserver {DNS_ADDRESS}\n"
+    );
+    if std::fs::read_to_string(file).is_ok_and(|known| known == text) {
+        return Ok(());
+    }
+    let couldnt = |err: std::io::Error| format!("couldn't write {}: {err}", file.display());
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/"))).map_err(couldnt)?;
+    let mut fresh = file.as_os_str().to_owned();
+    fresh.push(format!(".{}", std::process::id()));
+    let written = std::fs::write(&fresh, text).and_then(|()| std::fs::rename(&fresh, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    written.map_err(couldnt)
+}
+
 /// The sandbox's arguments for `bwrap`, ending with what it runs. A namespace of its own for
-/// everything, the network's included unless the game gets it, and IPC's unless it runs on X11,
-/// whose shared memory would be cut off; the user's, in which no more can be made, where
-/// bubblewrap can see to that. The system read-only, as it is here; devices, the display's and
-/// sound's sockets; Proton under a throwaway layer (read-only, where bubblewrap has no such
-/// layers); read-write the game's folder, the folders allowed it, and its own folder, the prefix.
-/// A new session, so the game can't type into the terminal, and the sandbox goes when its starter
-/// does. Then a clean environment, and [`RUN_SCRIPT`] in the .exe's folder — set going by the
-/// running program, which sets the syscall filter in place first ([`serve_filtered_if_asked`]),
-/// where there's a filter for this architecture.
+/// everything, the network's included unless the game gets it (pasta's then: [`command`]), and
+/// IPC's unless it runs on X11, whose shared memory would be cut off; the user's, in which no more
+/// can be made, where bubblewrap can see to that — and under pasta, where bubblewrap starts as
+/// root of pasta's namespace, with every capability in it, one that makes the game the user again,
+/// with none. The system read-only, as it is here, with the sandbox's own resolv.conf for a game
+/// given the network; devices, the display's and sound's sockets. For a Windows game, Proton under a throwaway layer (read-only, where
+/// bubblewrap has no such layers), and the game's folder read-write; for a web game, its folder
+/// read-only. The folders allowed it, read-only and read-write as allowed, and its own folder
+/// read-write. A new session, so the game can't type into the terminal, and the sandbox goes when
+/// its starter does. Then a clean environment, and, set going by the running program, which sets
+/// the syscall filter in place first ([`serve_filtered_if_asked`]) where there's a filter for this
+/// architecture: [`RUN_SCRIPT`], in the .exe's folder; or the server and the browser, in the home
+/// the game sees.
 pub(crate) fn bwrap_args(plan: &Plan, host: &Host) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut add = |words: &[&OsStr]| args.extend(words.iter().map(|word| word.to_os_string()));
     let namespaces = ["--die-with-parent", "--new-session", "--unshare-pid", "--unshare-uts"];
     add(&namespaces.map(OsStr::new));
     add(&["--unshare-cgroup-try".as_ref()]);
+    if plan.network {
+        let (uid, gid) = (host.ids.0.to_string(), host.ids.1.to_string());
+        let user = ["--unshare-user", "--uid", &uid, "--gid", &gid, "--cap-drop", "ALL"];
+        add(&user.map(OsStr::new));
+    } else if host.userns_locked {
+        add(&["--unshare-user".as_ref()]);
+    }
     if host.userns_locked {
-        add(&["--unshare-user", "--disable-userns"].map(OsStr::new));
+        add(&["--disable-userns".as_ref()]);
     }
     if plan.wayland {
         add(&["--unshare-ipc".as_ref()]);
@@ -242,15 +407,17 @@ pub(crate) fn bwrap_args(plan: &Plan, host: &Host) -> Vec<OsString> {
         }
     }
     add(&["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsStr::new));
+    // Given the network, name lookups go to pasta, which passes them on to this computer's own
+    // resolver: where /etc/resolv.conf leads, the sandbox's own says so.
+    if let Some((own, there)) = host.resolver.as_ref().filter(|_| plan.network) {
+        add(&["--ro-bind".as_ref(), own.as_os_str(), there.as_os_str()]);
+    }
     for device in &host.devices {
         add(&["--dev-bind".as_ref(), device.as_os_str(), device.as_os_str()]);
     }
     let read_only =
         |path: &Path| -> [OsString; 3] { ["--ro-bind".into(), path.into(), path.into()] };
     let mut shown: Vec<&Path> = host.udev.iter().map(PathBuf::as_path).collect();
-    if plan.network {
-        shown.extend(host.resolver.as_deref());
-    }
     if let Some(runtime) = &host.runtime_dir {
         add(&["--perms".as_ref(), "0700".as_ref(), "--dir".as_ref(), runtime.as_os_str()]);
     }
@@ -270,62 +437,102 @@ pub(crate) fn bwrap_args(plan: &Plan, host: &Host) -> Vec<OsString> {
     // default prefix): given a throwaway layer, they can, and what they write goes with the
     // sandbox. Never the folder itself: a game that changed Proton would reach every game it runs,
     // the unsandboxed ones too.
-    match host.overlays {
-        true => {
-            args.extend(["--overlay-src".into(), plan.proton.into()]);
-            args.extend(["--tmp-overlay".into(), plan.proton.into()]);
+    if let Runner::Proton { proton, .. } = plan.runner {
+        match host.overlays {
+            true => {
+                args.extend(["--overlay-src".into(), proton.into()]);
+                args.extend(["--tmp-overlay".into(), proton.into()]);
+            }
+            false => args.extend(read_only(proton)),
         }
-        false => args.extend(read_only(plan.proton)),
     }
-    if let Some(filter) = &host.filter_exe {
-        args.extend(["--ro-bind".into(), filter.into(), FILTER_IN_SANDBOX.into()]);
+    // The running program goes in as the first step where there's a filter to set, and always
+    // for a web game, whose server it is.
+    let step = match plan.runner {
+        Runner::Proton { .. } => host.program.as_ref().filter(|_| host.filter),
+        Runner::Web { .. } => host.program.as_ref(),
+    };
+    if let Some(program) = step {
+        args.extend(["--ro-bind".into(), program.into(), PROGRAM_IN_SANDBOX.into()]);
     }
-    let writable = std::iter::once(plan.game_dir)
-        .chain(plan.allowed.iter().map(PathBuf::as_path))
-        .chain([plan.prefix]);
-    for dir in writable {
+    let game_dir = match plan.runner {
+        Runner::Proton { .. } => "--bind",
+        Runner::Web { .. } => "--ro-bind",
+    };
+    args.extend([game_dir.into(), plan.game_dir.into(), plan.game_dir.into()]);
+    for dir in plan.allow_read {
+        args.extend(read_only(dir));
+    }
+    for dir in plan.allow_write.iter().map(PathBuf::as_path).chain([plan.own_folder]) {
         args.extend(["--bind".into(), dir.into(), dir.into()]);
     }
-    args.extend(["--chdir".into(), plan.exe.parent().unwrap_or(plan.game_dir).into()]);
+    let workdir = match plan.runner {
+        Runner::Proton { exe, .. } => exe.parent().unwrap_or(plan.game_dir).to_path_buf(),
+        Runner::Web { .. } => plan.own_folder.join(HOME_DIR),
+    };
+    args.extend(["--chdir".into(), workdir.into()]);
     args.push("--clearenv".into());
     for (key, value) in sandbox_env(plan, host) {
         args.extend(["--setenv".into(), key.into(), value]);
     }
     args.push("--".into());
-    if host.filter_exe.is_some() {
-        args.extend([FILTER_IN_SANDBOX.into(), FILTERED_MARKER.into(), plan.name.into()]);
+    match plan.runner {
+        Runner::Proton { proton, exe, game_args, .. } => {
+            if step.is_some() {
+                args.extend([PROGRAM_IN_SANDBOX.into(), FILTERED_MARKER.into(), plan.name.into()]);
+            }
+            args.extend(["/bin/sh".into(), "-c".into(), RUN_SCRIPT.into(), "sh".into()]);
+            args.extend([proton.into(), exe.into()]);
+            args.extend(game_args.iter().map(OsString::from));
+        }
+        Runner::Web { browser, page } => {
+            args.extend([PROGRAM_IN_SANDBOX.into(), WEB_MARKER.into(), plan.name.into()]);
+            args.extend([plan.game_dir.into(), page.file_name().unwrap_or_default().into()]);
+            args.push(browser.into());
+            let profile = plan.own_folder.join(web::PROFILE_DIR);
+            args.extend(web::browser_args(&profile, &web::app_id(plan.game_dir)));
+        }
     }
-    args.extend(["/bin/sh".into(), "-c".into(), RUN_SCRIPT.into(), "sh".into()]);
-    args.extend([plan.proton.into(), plan.exe.into()]);
-    args.extend(plan.game_args.iter().map(OsString::from));
     args
 }
 
 /// The environment inside the sandbox. What the computer passes along ([`Host::env`]), the
-/// session's display and runtime folder, then what Proton needs outside Steam: its data folder
-/// (the prefix), a Steam client folder (an empty one: there is no Steam in the sandbox), the game's
-/// folder, the home the game sees. The Wayland driver switched on where it's used, and the shader
-/// caches kept whole, so what was compiled once isn't thrown away and compiled again mid-game (the
-/// user's own settings for them win).
+/// session's display and runtime folder, and the home the game sees, in its own folder. Then, for
+/// a Windows game, what Proton needs outside Steam: its data folder (the prefix), a Steam client
+/// folder (an empty one: there is no Steam in the sandbox), the game's folder, and the Wayland
+/// driver switched on where it's used; for a web game, the browser's crash reporter and Remote
+/// Settings off ([`web::BROWSER_ENV`]). And the shader caches kept whole, so what was compiled once isn't thrown away and compiled again
+/// mid-game (the user's own settings for them win).
 fn sandbox_env(plan: &Plan, host: &Host) -> Vec<(String, OsString)> {
     let mut env = host.env.clone();
     let mut set = |key: &str, value: OsString| {
         env.retain(|(known, _)| known != key);
         env.push((key.to_string(), value));
     };
-    set("HOME", plan.prefix.join(HOME_DIR).into());
+    set("HOME", plan.own_folder.join(HOME_DIR).into());
     set("PATH", "/usr/local/bin:/usr/bin:/bin".into());
-    set("STEAM_COMPAT_DATA_PATH", plan.prefix.into());
-    set("STEAM_COMPAT_CLIENT_INSTALL_PATH", plan.prefix.join(STEAM_CLIENT_DIR).into());
-    set("STEAM_COMPAT_INSTALL_PATH", plan.game_dir.into());
-    set("WINEPREFIX", plan.prefix.join(PFX_DIR).into());
+    match plan.runner {
+        Runner::Proton { .. } => {
+            set("STEAM_COMPAT_DATA_PATH", plan.own_folder.into());
+            set("STEAM_COMPAT_CLIENT_INSTALL_PATH", plan.own_folder.join(STEAM_CLIENT_DIR).into());
+            set("STEAM_COMPAT_INSTALL_PATH", plan.game_dir.into());
+            set("WINEPREFIX", plan.own_folder.join(PFX_DIR).into());
+        }
+        Runner::Web { .. } => {
+            for &(key, value) in web::BROWSER_ENV {
+                set(key, value.into());
+            }
+        }
+    }
     if let Some(runtime) = &host.runtime_dir {
         set("XDG_RUNTIME_DIR", runtime.into());
     }
     match (&host.wayland, &host.x11) {
         (Some((name, _)), _) if plan.wayland => {
             set("WAYLAND_DISPLAY", name.into());
-            set(proton::WAYLAND_SWITCH, "1".into());
+            if let Runner::Proton { .. } = plan.runner {
+                set(proton::WAYLAND_SWITCH, "1".into());
+            }
         }
         (_, Some((display, authority))) if !plan.wayland => {
             set("DISPLAY", display.into());
@@ -338,6 +545,13 @@ fn sandbox_env(plan: &Plan, host: &Host) -> Vec<(String, OsString)> {
     for &(key, value) in SHADER_CACHES {
         if !env.iter().any(|(known, _)| known == key) {
             env.push((key.to_string(), value.into()));
+        }
+    }
+    // proton-cachyos's FSR4 upgrade, off where the user hasn't set it and the run doesn't keep it:
+    // at every start it downloads AMD's upscaler, which fails without the network, at length.
+    if let Runner::Proton { keep_fsr4: false, .. } = plan.runner {
+        if !env.iter().any(|(known, _)| known == proton::FSR4_SWITCH) {
+            env.push((proton::FSR4_SWITCH.to_string(), "0".into()));
         }
     }
     env
@@ -357,12 +571,55 @@ fn passed_along(key: &str) -> bool {
 /// registry, which closing the sandbox under it would lose. The game's exit status is the run's.
 pub(crate) const RUN_SCRIPT: &str = r#"proton=$1; shift; "$proton/proton" waitforexitandrun "$@"; status=$?; "$proton/files/bin/wineserver" -w 2>/dev/null; exit $status"#;
 
-/// Where the running program is put in the sandbox, read-only, to set the syscall filter in place.
-const FILTER_IN_SANDBOX: &str = "/run/win_ter";
+/// What gives a game the network: pasta, from passt.
+pub(crate) const PASTA: &str = "pasta";
+/// pasta's arguments, before the command it runs ([`command`]): the game's network set up as this
+/// computer's is (its addresses and routes), quietly; nothing forwarded into it, nor out of it to
+/// this computer's own ports (`--tcp-ports` to `--udp-ns`, none); and no address in it standing
+/// for this computer (`--map-host-loopback`, `--map-guest-addr`, none) — by default the gateway's
+/// would, and what listens on this computer's loopback would be the game's to reach. Name lookups
+/// sent to [`DNS_ADDRESS`] are passed on to this computer's own resolver.
+const PASTA_ARGS: &[&str] = &[
+    "--config-net",
+    "--quiet",
+    "--tcp-ports",
+    "none",
+    "--udp-ports",
+    "none",
+    "--tcp-ns",
+    "none",
+    "--udp-ns",
+    "none",
+    "--map-host-loopback",
+    "none",
+    "--map-guest-addr",
+    "none",
+    "--dns-forward",
+    DNS_ADDRESS,
+];
+/// Where a game given the network sends its name lookups, which pasta passes on to this
+/// computer's own resolver (the first its resolv.conf names) — which may be one this computer
+/// serves itself, on its loopback (systemd-resolved's 127.0.0.53), out of the game's reach. A
+/// link-local address, no real computer's.
+const DNS_ADDRESS: &str = "169.254.1.1";
+/// Where the sandbox's own resolv.conf is kept, in the user's cache folder ([`Host::resolver`]).
+const RESOLV_CONF_HERE: &str = "win_ter/resolv.conf";
+/// Where the running program is put in the sandbox, read-only, as its first step: to set the
+/// syscall filter in place, and to serve a web game.
+const PROGRAM_IN_SANDBOX: &str = "/run/win_ter";
 /// What the running program is started with in the sandbox to set the syscall filter in place and
 /// run the rest of its arguments ([`serve_filtered_if_asked`]): a marker no command uses.
 const FILTERED_MARKER: &str = "--win-ter-filtered";
-/// The home the game sees, in its own folder.
+/// What it is started with to serve a web game to a browser, the filter set in place first where
+/// there's one ([`serve_filtered_if_asked`]): another such marker.
+const WEB_MARKER: &str = "--win-ter-web";
+/// What it is started with under pasta, before bubblewrap, to keep a game given the network off
+/// this computer and the local network ([`keep_off_then_run`]): another such marker.
+const NET_MARKER: &str = "--win-ter-net";
+/// Where distributions put `ip`, for a `PATH` that leaves them out.
+const SBIN_DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
+/// The home the game sees, in its own folder: a Windows game's Wine, and a web game's browser,
+/// keep their settings there.
 pub(crate) const HOME_DIR: &str = "home";
 /// The Steam client folder Proton is told of, in the game's own folder: empty, as there's no Steam
 /// in the sandbox.
@@ -414,15 +671,31 @@ mod tests {
             x11: Some((":0".into(), Some(PathBuf::from("/run/user/1000/xauth_abc")))),
             sound: vec![PathBuf::from("/run/user/1000/pipewire-0")],
             udev: Some(PathBuf::from("/run/udev")),
-            resolver: Some(PathBuf::from("/run/systemd/resolve")),
+            resolver: Some((
+                PathBuf::from("/home/u/.cache/win_ter/resolv.conf"),
+                PathBuf::from("/run/systemd/resolve/stub-resolv.conf"),
+            )),
+            ip: Some(PathBuf::from("/usr/bin/ip")),
+            own: lan::Own {
+                networks: ["192.168.1.0/24", "2001:db8:1::/64"]
+                    .iter()
+                    .filter_map(|net| lan::Net::parse(net))
+                    .collect(),
+                addresses: ["192.168.1.50/32", "172.17.0.1/32", "2001:db8:1::5/128"]
+                    .iter()
+                    .filter_map(|net| lan::Net::parse(net))
+                    .collect(),
+            },
+            ids: (1000, 1001),
             env: vec![
-                ("LANG".into(), "en_US.UTF-8".into()),
+                ("LANG".into(), "own-locale".into()),
                 ("DXVK_HUD".into(), "fps".into()),
                 ("MESA_SHADER_CACHE_MAX_SIZE".into(), "2G".into()),
             ],
             overlays: true,
             userns_locked: true,
-            filter_exe: Some(PathBuf::from("/opt/runner/runner")),
+            program: Some(PathBuf::from("/opt/runner/runner")),
+            filter: true,
         }
     }
 
@@ -446,21 +719,27 @@ mod tests {
         args.windows(seq.len()).any(|window| window.iter().zip(seq).all(|(arg, want)| arg == want))
     }
 
+    /// A Windows game's run, its .exe deeper than its folder.
     fn plan<'a>(
         network: bool,
         wayland: bool,
-        allowed: &'a [PathBuf],
+        allow_write: &'a [PathBuf],
         game_args: &'a [String],
     ) -> Plan<'a> {
         Plan {
             name: "runner",
-            proton: Path::new("/protons/cachy"),
-            exe: Path::new("/games/G/bin/g.exe"),
+            runner: Runner::Proton {
+                proton: Path::new("/protons/cachy"),
+                exe: Path::new("/games/G/bin/g.exe"),
+                game_args,
+                keep_fsr4: false,
+            },
             game_dir: Path::new("/games/G"),
-            prefix: Path::new("/home/u/Games/manual_run_proton_prefixes/G-1"),
-            allowed,
-            game_args,
+            own_folder: Path::new("/home/u/Games/manual_run_proton_prefixes/G-1"),
+            allow_read: &[],
+            allow_write,
             network,
+            lan: false,
             wayland,
         }
     }
@@ -476,7 +755,7 @@ mod tests {
         let args = words(&bwrap_args(&plan(false, true, &[], &game_args), &host()));
         for seq in [
             &["--unshare-user", "--disable-userns"][..],
-            &["--ro-bind", "/opt/runner/runner", FILTER_IN_SANDBOX],
+            &["--ro-bind", "/opt/runner/runner", PROGRAM_IN_SANDBOX],
             &["--unshare-net"],
             &["--unshare-ipc"],
             &["--new-session"],
@@ -502,7 +781,7 @@ mod tests {
             &["--setenv", "PROTON_ENABLE_WAYLAND", "1"],
             &[
                 "--",
-                FILTER_IN_SANDBOX,
+                PROGRAM_IN_SANDBOX,
                 FILTERED_MARKER,
                 "runner",
                 "/bin/sh",
@@ -522,8 +801,11 @@ mod tests {
             X11_SOCKETS,
             "/run/user/1000/xauth_abc",
             "DISPLAY",
-            "/run/systemd/resolve",
+            "/home/u/.cache/win_ter/resolv.conf",
+            "/run/systemd/resolve/stub-resolv.conf",
             "--share-net",
+            "--uid",
+            "--cap-drop",
         ] {
             assert!(!args.iter().any(|arg| arg == absent), "{absent} has no place here: {args:?}");
         }
@@ -545,7 +827,7 @@ mod tests {
                 && !has(&args, &["--bind", "/protons/cachy", "/protons/cachy"])
         );
 
-        let older = Host { overlays: false, userns_locked: false, filter_exe: None, ..host() };
+        let older = Host { overlays: false, userns_locked: false, filter: false, ..host() };
         let args = words(&bwrap_args(&plan(false, true, &[], &game_args), &older));
         assert!(
             has(&args, &["--ro-bind", "/protons/cachy", "/protons/cachy"]),
@@ -559,21 +841,41 @@ mod tests {
             "--tmp-overlay",
             "--disable-userns",
             "--unshare-user",
-            FILTER_IN_SANDBOX,
+            PROGRAM_IN_SANDBOX,
             FILTERED_MARKER,
         ] {
             assert!(!args.iter().any(|arg| arg == absent), "{absent} has no place here: {args:?}");
         }
     }
 
-    /// With the network, the resolver's folder is shown too; on X11, the X sockets (after the fresh
-    /// `/tmp`) and the authority file, the host's IPC kept, and no Wayland at all; and the folders
-    /// allowed are writable.
+    /// With the network (pasta's), no network namespace of bubblewrap's, and the game made the user
+    /// again, with no capabilities — bubblewrap starts as root of pasta's namespace — and the
+    /// sandbox's own resolv.conf shown where /etc/resolv.conf leads, after the fresh `/tmp`; on
+    /// X11, the X sockets (after the fresh `/tmp`) and the authority file, the host's IPC kept, and
+    /// no Wayland at all; and the folders allowed are writable.
     #[test]
     fn the_network_and_x11_add_what_they_need_and_nothing_more() {
         let allowed = [PathBuf::from("/mnt/mods")];
         let args = words(&bwrap_args(&plan(true, false, &allowed, &[]), &host()));
-        assert!(has(&args, &["--ro-bind", "/run/systemd/resolve", "/run/systemd/resolve"]));
+        let user = [
+            "--unshare-user",
+            "--uid",
+            "1000",
+            "--gid",
+            "1001",
+            "--cap-drop",
+            "ALL",
+            "--disable-userns",
+        ];
+        assert!(has(&args, &user), "{args:?}");
+        assert!(has(
+            &args,
+            &[
+                "--ro-bind",
+                "/home/u/.cache/win_ter/resolv.conf",
+                "/run/systemd/resolve/stub-resolv.conf"
+            ]
+        ));
         assert!(has(&args, &["--ro-bind", X11_SOCKETS, X11_SOCKETS]));
         assert!(has(&args, &["--ro-bind", "/run/user/1000/xauth_abc", "/run/user/1000/xauth_abc"]));
         assert!(has(&args, &["--setenv", "DISPLAY", ":0"]));
@@ -589,6 +891,103 @@ mod tests {
         }
         let at = |word: &str| args.iter().position(|arg| arg == word).unwrap();
         assert!(at("/tmp") < at(X11_SOCKETS));
+        assert!(at("/tmp") < at("/run/systemd/resolve/stub-resolv.conf"));
+        assert_eq!(args.iter().filter(|arg| *arg == "--unshare-user").count(), 1);
+
+        let older = Host { userns_locked: false, ..host() };
+        let args = words(&bwrap_args(&plan(true, true, &[], &[]), &older));
+        assert!(has(&args, &user[..7]), "the user again, where no more namespaces can't be locked");
+        assert!(!args.iter().any(|arg| arg == "--disable-userns"));
+        let no_resolver = Host { resolver: None, ..host() };
+        let args = words(&bwrap_args(&plan(true, true, &[], &[]), &no_resolver));
+        assert!(!args.iter().any(|arg| arg.contains("resolv")), "{args:?}");
+    }
+
+    /// The sandbox's command is bubblewrap's; for a game given the network, under pasta — nothing
+    /// forwarded in or out, no address standing for this computer, name lookups passed on.
+    #[test]
+    fn a_game_given_the_network_is_sandboxed_under_pasta() {
+        let alone = words(&command(&plan(false, true, &[], &[]), &host()));
+        assert_eq!(alone[0], "bwrap");
+        assert!(!alone.iter().any(|word| word == PASTA));
+        let networked = words(&command(&plan(true, true, &[], &[]), &host()));
+        let bwrap = networked.iter().position(|word| word == "bwrap").unwrap();
+        let dashes = networked.iter().position(|word| word == "--").unwrap();
+        assert_eq!(networked[0], PASTA);
+        assert_eq!(networked[1..dashes], *PASTA_ARGS);
+        assert_eq!(networked[dashes + 1..dashes + 3], ["/opt/runner/runner", NET_MARKER]);
+        assert_eq!(bwrap, dashes + 6, "the step under pasta, then bubblewrap: {networked:?}");
+        for seq in [
+            &["--config-net"][..],
+            &["--tcp-ports", "none"],
+            &["--udp-ports", "none"],
+            &["--tcp-ns", "none"],
+            &["--udp-ns", "none"],
+            &["--map-host-loopback", "none"],
+            &["--map-guest-addr", "none"],
+            &["--dns-forward", DNS_ADDRESS],
+        ] {
+            assert!(has(&networked[..bwrap], seq), "{seq:?} in {networked:?}");
+        }
+        assert_eq!(
+            networked[bwrap + 1..],
+            words(&bwrap_args(&plan(true, true, &[], &[]), &host()))
+        );
+    }
+
+    /// Under pasta, the running program keeps the game off what it mustn't reach before
+    /// bubblewrap starts, signed with the run's name, by `ip`: the local ranges and this
+    /// computer's networks and addresses outside them; let reach the local network, this
+    /// computer's addresses alone. With no `ip` found, no such step (the command line refuses the
+    /// run first), nor without the network.
+    #[test]
+    fn a_game_given_the_network_is_kept_off_this_computer_and_the_local_network_first() {
+        let step = |plan: &Plan, host: &Host| {
+            let command = words(&command(plan, host));
+            let bwrap = command.iter().position(|word| word == "bwrap").unwrap();
+            match command[..bwrap].iter().position(|word| word == "--") {
+                Some(dashes) => command[dashes + 1..bwrap].to_vec(),
+                None => Vec::new(),
+            }
+        };
+        let kept_off = step(&plan(true, true, &[], &[]), &host());
+        assert_eq!(kept_off[..4], ["/opt/runner/runner", NET_MARKER, "runner", "/usr/bin/ip"]);
+        let nets: Vec<&str> = kept_off[4].split(',').collect();
+        for net in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "2001:db8:1::/64"]
+        {
+            assert!(nets.contains(&net), "{net} in {nets:?}");
+        }
+        for held in ["192.168.1.0/24", "192.168.1.50/32", "172.17.0.1/32", "2001:db8:1::5/128"] {
+            assert!(!nets.contains(&held), "{held}, inside another, isn't listed: {nets:?}");
+        }
+        let lan = Plan { lan: true, ..plan(true, true, &[], &[]) };
+        assert_eq!(step(&lan, &host())[4], "192.168.1.50/32,172.17.0.1/32,2001:db8:1::5/128");
+        assert!(step(&plan(true, true, &[], &[]), &Host { ip: None, ..host() }).is_empty());
+        assert!(step(&plan(false, true, &[], &[]), &host()).is_empty());
+        assert!(DNS_ADDRESS.parse::<std::net::Ipv4Addr>().is_ok_and(|dns| dns.is_link_local()));
+    }
+
+    /// The sandbox's resolv.conf sends lookups to pasta's address; written where it's missing or
+    /// different, left alone where it's as it should be, with nothing left beside it.
+    #[test]
+    fn the_sandboxs_resolv_conf_names_pastas_address() {
+        let base = scratch("resolv");
+        let file = base.join("cache/win_ter/resolv.conf");
+        write_resolv_conf(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let nameservers: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(nameservers, [format!("nameserver {DNS_ADDRESS}")]);
+        let modified = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        let first = modified();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_resolv_conf(&file).unwrap();
+        assert_eq!(modified(), first, "left alone");
+        std::fs::write(&file, "nameserver 127.0.0.53\n").unwrap();
+        write_resolv_conf(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        let beside: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().collect();
+        assert_eq!(beside.len(), 1, "{beside:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The environment inside: Proton's folders, the home the game sees, the user's tuning passed
@@ -609,10 +1008,59 @@ mod tests {
         assert_eq!(get("WINEPREFIX"), Some(format!("{prefix}/pfx")));
         assert_eq!(get("XDG_RUNTIME_DIR").as_deref(), Some("/run/user/1000"));
         assert_eq!(get("DXVK_HUD").as_deref(), Some("fps"));
-        assert_eq!(get("LANG").as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(get("LANG").as_deref(), Some("own-locale"));
         assert_eq!(get("MESA_SHADER_CACHE_MAX_SIZE").as_deref(), Some("2G"), "the user's own wins");
         assert_eq!(get("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP").as_deref(), Some("1"));
+        assert_eq!(get("PROTON_FSR4_UPGRADE").as_deref(), Some("0"), "FSR4's download, off");
         assert_eq!(env.iter().filter(|(key, _)| key == "HOME").count(), 1);
+    }
+
+    /// proton-cachyos's FSR4 upgrade is switched off, but not where the user set it themselves,
+    /// nor where the run keeps it (`--proton-fsr4-dont-unset`) — and a web game has no Proton.
+    #[test]
+    fn the_fsr4_upgrade_is_off_unless_the_user_or_the_run_says_otherwise() {
+        let fsr4 = |plan: &Plan, host: &Host| {
+            let env = sandbox_env(plan, host);
+            let mut set = env.iter().filter(|(key, _)| key == proton::FSR4_SWITCH);
+            let value = set.next().map(|(_, value)| value.to_string_lossy().into_owned());
+            assert!(set.next().is_none(), "set once at most");
+            value
+        };
+        assert_eq!(fsr4(&plan(false, true, &[], &[]), &host()).as_deref(), Some("0"));
+        let mut theirs = host();
+        theirs.env.push((proton::FSR4_SWITCH.into(), "1".into()));
+        assert_eq!(fsr4(&plan(false, true, &[], &[]), &theirs).as_deref(), Some("1"));
+        let mut kept = plan(false, true, &[], &[]);
+        if let Runner::Proton { keep_fsr4, .. } = &mut kept.runner {
+            *keep_fsr4 = true;
+        }
+        assert_eq!(fsr4(&kept, &host()), None);
+        let page = Path::new("/games/G/index.html");
+        let web = Plan {
+            runner: Runner::Web { browser: Path::new("/usr/bin/firefox"), page },
+            ..plan(false, true, &[], &[])
+        };
+        assert_eq!(fsr4(&web, &host()), None);
+    }
+
+    /// A web game's browser keeps no crash reports, and fetches none of Mozilla's lists, even given
+    /// the network: Remote Settings is off either way.
+    #[test]
+    fn a_web_games_browser_fetches_no_lists_even_given_the_network() {
+        let page = Path::new("/games/G/index.html");
+        let env = |network: bool| {
+            let web = Plan {
+                runner: Runner::Web { browser: Path::new("/usr/bin/firefox"), page },
+                ..plan(network, true, &[], &[])
+            };
+            let env = sandbox_env(&web, &host());
+            let value = |key: &str| {
+                env.iter().find(|(known, _)| known == key).map(|(_, value)| value.clone())
+            };
+            (value("MOZ_CRASHREPORTER_DISABLE"), value("MOZ_REMOTE_SETTINGS_DISABLED"))
+        };
+        assert_eq!(env(false), (Some("1".into()), Some("1".into())));
+        assert_eq!(env(true), (Some("1".into()), Some("1".into())));
     }
 
     /// What goes in from the user's environment: locale, timezone, user name and tuning — not what

@@ -8,23 +8,28 @@ use std::process::Command;
 
 use crate::steam;
 
-/// Where each game's own folder is made, in the home: in `~/Games`, beside the user's other
-/// games.
+/// Where each Windows game's own folder is made, in the home: in `~/Games`, beside the user's
+/// other games.
 pub(crate) const PREFIXES_DIR: &str = "Games/manual_run_proton_prefixes";
 /// The Wine prefix proper — the C: drive and the registry — in a game's own folder, as Proton
 /// keeps it in the folder it's given.
 pub(crate) const PFX_DIR: &str = "pfx";
 
-/// The game's own folder, by default: in [`PREFIXES_DIR`] under `home`, named for the game's
-/// folder `game_dir`, then a checksum of that folder's whole path, so that games in same-named
-/// folders never share one.
+/// A Windows game's own folder, by default: in [`PREFIXES_DIR`] under `home`, named for the game's
+/// folder `game_dir` ([`named_for`]).
 pub(crate) fn own_folder(home: &Path, game_dir: &Path) -> PathBuf {
+    named_for(&home.join(PREFIXES_DIR), game_dir)
+}
+
+/// A game's own folder in `parent`: named for the game's folder `game_dir`, then a checksum of
+/// that folder's whole path, so that games in same-named folders never share one.
+pub(crate) fn named_for(parent: &Path, game_dir: &Path) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     let name = game_dir
         .file_name()
         .map_or_else(|| "game".to_string(), |name| name.to_string_lossy().into_owned());
     let checksum = crc32fast::hash(game_dir.as_os_str().as_bytes());
-    home.join(PREFIXES_DIR).join(format!("{name}-{checksum:08x}"))
+    parent.join(format!("{name}-{checksum:08x}"))
 }
 
 /// A prefix another launcher made for a game: the launcher, its name for the game, and the
@@ -119,11 +124,168 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
     done
 }
 
+/// What to say of the prefix in `folder` (a game's own folder, or another launcher's) before the
+/// Proton in `proton_dir` runs it, where that Proton will call its version invalid — needlessly:
+/// the version, written by the Proton that ran it last (the folder's `version` file), is only in a
+/// form this one can't read (proton-cachyos writes `CachyOS-11.0-100`, Valve's Protons `11.0-100`,
+/// and neither reads the other's), and Proton updates the prefix in place as for any other
+/// ([`proton_reads`]). None where the two are the same, the folder has none yet, either isn't a
+/// version at all (a damaged file, which Proton reports as it does), or Proton reads both: it then
+/// upgrades the prefix, or, run on one a newer Proton ran, sets it up afresh ([`older_proton`]).
+pub(crate) fn version_note(folder: &Path, proton_dir: &Path) -> Option<String> {
+    let (last, now) = versions(folder, proton_dir)?;
+    let a_version = |text: &str| {
+        !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_graphic())
+    };
+    let unreadable = proton_reads(&last).is_none() || proton_reads(&now).is_none();
+    (last != now && a_version(&last) && a_version(&now) && unreadable).then(|| {
+        format!(
+            "Proton will say this prefix has an invalid version. Harmless: the Proton that ran it \
+             last wrote its version ({last}) in a form this one can't read. The prefix is updated \
+             in place, saves included (which slows this start), and this shows once each time the \
+             game's Proton changes"
+        )
+    })
+}
+
+/// A Proton older than the one that last ran a prefix ([`older_proton`]): the versions each wrote
+/// there — the prefix's (`last`), and this Proton's (`now`).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Older {
+    pub(crate) last: String,
+    pub(crate) now: String,
+}
+
+/// Where the Proton in `proton_dir` is older than the one that last ran the prefix in `folder` — by
+/// the major and minor numbers of their versions, compared as Proton compares them
+/// ([`proton_reads`]) — the two versions. Proton then says it removes the prefix ("Removing newer
+/// prefix"): it deletes every file it put there, the registry (`system.reg`, `user.reg`, where
+/// games keep their settings) among them, and sets it up afresh; the files the game wrote stay.
+/// None where it is as new or newer, the folder has no version yet, or either version is one
+/// Proton can't read: it then updates the prefix in place ([`version_note`]).
+pub(crate) fn older_proton(folder: &Path, proton_dir: &Path) -> Option<Older> {
+    let (last, now) = versions(folder, proton_dir)?;
+    (proton_reads(&now)? < proton_reads(&last)?).then_some(Older { last, now })
+}
+
+/// The version the Proton that last ran the prefix in `folder` wrote there (the first line of its
+/// [`VERSION_FILE`]), and the one the Proton in `proton_dir` writes (its script's
+/// `CURRENT_PREFIX_VERSION`); None where the folder has none yet, or the script names none.
+fn versions(folder: &Path, proton_dir: &Path) -> Option<(String, String)> {
+    let last = std::fs::read_to_string(folder.join(VERSION_FILE)).ok()?;
+    let last = last.lines().next()?.trim().to_string();
+    let script = std::fs::read_to_string(proton_dir.join("proton")).ok()?;
+    let now = script.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("CURRENT_PREFIX_VERSION")?.trim_start();
+        Some(value.strip_prefix('=')?.trim().trim_matches(['"', '\'']).to_string())
+    })?;
+    Some((last, now))
+}
+
+/// A prefix's version as Proton reads it — `<major>.<minor>-<prefix's own number>` — as its major
+/// and minor numbers; None where Proton can't read it, which it then calls invalid.
+fn proton_reads(version: &str) -> Option<(u32, u32)> {
+    let (proton, own) = version.split_once('-')?;
+    let (major, minor) = proton.split_once('.')?;
+    if own.contains('-') || minor.contains('.') {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// The file in a prefix's folder (beside `pfx`) where Proton writes the version it ran it with.
+const VERSION_FILE: &str = "version";
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proton::tests::scratch;
+    use crate::proton::tests::{fake_proton, scratch};
     use crate::steam::tests::shortcuts_vdf;
+
+    /// Before a run, a prefix last run by a Proton that wrote its version in a form this one can't
+    /// read — proton-cachyos's and Valve's, either way round, or proton-cachyos's after an update —
+    /// is said to be fine, though Proton will call its version invalid. Nothing is said for the same
+    /// version, a first run, versions Proton reads (an upgrade; a newer Proton's prefix, which it
+    /// reports as it does), or what isn't a version.
+    #[test]
+    fn a_prefix_whose_version_proton_cant_read_is_said_to_be_fine() {
+        let dir = scratch("version_note");
+        let (folder, proton) = (dir.join("prefix"), dir.join("proton"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = |last: Option<&str>, now: &str| {
+            let script = format!("#!/usr/bin/env python3\nCURRENT_PREFIX_VERSION=\"{now}\"\n");
+            fake_proton(&proton, "100 stand-in", false, &script);
+            match last {
+                Some(last) => std::fs::write(folder.join("version"), format!("{last}\n")).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(folder.join("version"));
+                }
+            }
+            version_note(&folder, &proton)
+        };
+        let said =
+            note(Some("CachyOS-11.0-100"), "11.0-100").expect("proton-cachyos, then Valve's");
+        assert!(said.contains("Harmless") && said.contains("(CachyOS-11.0-100)"), "{said}");
+        assert!(
+            note(Some("11.0-100"), "CachyOS-11.0-100").is_some(),
+            "Valve's, then proton-cachyos"
+        );
+        assert!(
+            note(Some("CachyOS-11.0-100"), "CachyOS-11.1-100").is_some(),
+            "proton-cachyos, updated"
+        );
+        for (last, now) in [
+            (Some("11.0-100"), "11.0-100"),
+            (Some("CachyOS-11.0-100"), "CachyOS-11.0-100"),
+            (None, "11.0-100"),
+            (Some("10.0-105"), "11.0-100"),
+            (Some("12.0-1"), "11.0-100"),
+            (Some("not a version"), "11.0-100"),
+            (Some(""), "CachyOS-11.0-100"),
+        ] {
+            assert_eq!(note(last, now), None, "{last:?}, then {now}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before a run, a Proton older than the one that last ran the prefix is told apart, with both
+    /// versions — by their major and minor numbers, compared as numbers, as Proton compares them
+    /// before it sets such a prefix up afresh. Not as new a Proton (one only the prefix's own
+    /// number is ahead of, too, which Proton upgrades), a newer one, a first run, or a version
+    /// Proton can't read either way round (it calls it invalid and goes on).
+    #[test]
+    fn a_proton_older_than_the_one_that_last_ran_the_prefix_is_told_apart() {
+        let dir = scratch("older_proton");
+        let (folder, proton) = (dir.join("prefix"), dir.join("proton"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let older = |last: Option<&str>, now: &str| {
+            let script = format!("#!/usr/bin/env python3\nCURRENT_PREFIX_VERSION=\"{now}\"\n");
+            fake_proton(&proton, "100 stand-in", false, &script);
+            match last {
+                Some(last) => std::fs::write(folder.join("version"), format!("{last}\n")).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(folder.join("version"));
+                }
+            }
+            older_proton(&folder, &proton)
+        };
+        let told = older(Some("12.0-100"), "11.0-100");
+        assert_eq!(told, Some(Older { last: "12.0-100".into(), now: "11.0-100".into() }));
+        assert!(older(Some("11.1-5"), "11.0-100").is_some(), "a minor version back");
+        assert!(older(Some("9.10-1"), "9.9-1").is_some(), "9 comes before 10, as numbers");
+        for (last, now) in [
+            (Some("11.0-100"), "11.0-100"),
+            (Some("11.0-200"), "11.0-100"),
+            (Some("10.0-105"), "11.0-100"),
+            (None, "11.0-100"),
+            (Some("CachyOS-11.0-100"), "11.0-100"),
+            (Some("12.0-100"), "CachyOS-11.0-100"),
+            (Some("GE-Proton10-25"), "9.0-1"),
+        ] {
+            assert_eq!(older(last, now), None, "{last:?}, then {now}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A game's own folder is named for its folder, with a checksum of where that is: the same game
     /// always gets the same one, and same-named games in different places get their own.
